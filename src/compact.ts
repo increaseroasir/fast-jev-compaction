@@ -108,10 +108,8 @@ export function decideCall(
   if (answer.keepResult >= options.keepThreshold) {
     return { ...base, action: 'keep', reason: 'kept' };
   }
-  if (answer.keepCall >= options.keepThreshold) {
-    return { ...base, action: 'drop_result', reason: 'result_dropped' };
-  }
-  return { ...base, action: 'drop_call', reason: 'call_dropped' };
+  // Calls always stay: dropping them lost record IDs and what had already been done.
+  return { ...base, action: 'drop_result', reason: 'result_dropped' };
 }
 
 async function askBatch(
@@ -132,17 +130,26 @@ async function askBatch(
   );
 }
 
-function truncatedResultText(text: string, isError: boolean, headChars: number): string {
-  if (text.length <= headChars + 120) return text;
-  const head = headChars > 0 ? `${text.slice(0, headChars)}\n` : '';
-  return `${head}[fast-jev-compaction truncated ${text.length - headChars} chars of this tool result${
+/** Results shorter than this stay whole: they hold the IDs, counts and confirmations. */
+const SHORT_RESULT_CHARS = 1500;
+
+function truncatedResultText(
+  text: string,
+  isError: boolean,
+  headChars: number,
+  toolUseId: string,
+): string {
+  if (text.length < SHORT_RESULT_CHARS || text.length <= headChars * 2 + 300) return text;
+  const head = text.slice(0, headChars);
+  const tail = headChars > 0 ? text.slice(-headChars) : '';
+  return `${head}\n[fast-jev-compaction cut ${text.length - head.length - tail.length} chars from the middle of this tool result${
     isError ? ' (error)' : ''
-  }; re-run the tool if needed]`;
+  }. The full text is in this chat's .jsonl file under ~/.claude/projects: search it for ${toolUseId}. Do not repeat a write, send or charge to see it again]\n${tail}`;
 }
 
 /**
  * Rebuilds the conversation from the decisions. A dropped call disappears
- * together with its result; a dropped result keeps a bounded head and note.
+ * together with its result; a dropped result keeps its start, its end and a note.
  * Messages that lose all their content are removed; untouched messages are
  * returned as the same objects they came in as.
  */
@@ -175,6 +182,7 @@ export function applyDecisions(
           tool.text ?? '',
           tool.isError ?? false,
           headChars,
+          tool.tool_use_id,
         );
         if ((tool.text ?? '') === text) return tool;
         const copy: ToolUse = {
@@ -190,7 +198,12 @@ export function applyDecisions(
       .filter((result) => actions.get(result.tool_use_id) !== 'drop_call')
       .map((result) => {
         if (actions.get(result.tool_use_id) !== 'drop_result') return result;
-        const text = truncatedResultText(result.text, result.isError ?? false, headChars);
+        const text = truncatedResultText(
+          result.text,
+          result.isError ?? false,
+          headChars,
+          result.tool_use_id,
+        );
         return text === result.text
           ? result
           : {

@@ -259,23 +259,23 @@ describe('decisions', () => {
   const options = { keepThreshold: 0.5 };
   const unpinned = { id: 't1', tool: 'Read', pinned: false };
 
-  it('keeps, drops the result, or drops the call based on the keep probabilities', () => {
+  it('keeps or shortens the result, and never drops the call, based on the keep probabilities', () => {
     expect(decideCall(unpinned, { keepCall: 0.9, keepResult: 0.7 }, options).action).toBe('keep');
     expect(decideCall(unpinned, { keepCall: 0.9, keepResult: 0.2 }, options).action).toBe('drop_result');
-    expect(decideCall(unpinned, { keepCall: 0.1, keepResult: 0.2 }, options).action).toBe('drop_call');
+    expect(decideCall(unpinned, { keepCall: 0.1, keepResult: 0.2 }, options).action).toBe('drop_result');
     expect(decideCall({ ...unpinned, pinned: true }, { keepCall: 0, keepResult: 0 }, options)).toMatchObject({
       action: 'keep',
       reason: 'pinned',
     });
   });
 
-  it('removes dropped calls and truncates dropped results', () => {
+  it('removes calls it is told to drop and truncates dropped results', () => {
     const messages = transcript();
     messages[4]!.toolUses[0]!.text = 'x'.repeat(2000);
     messages[5]!.toolResults![0]!.text = 'x'.repeat(2000);
     const calls = collectToolCalls(messages, 0);
     const decisions = [
-      decideCall(calls[0]!, { keepCall: 0.1, keepResult: 0.1 }, options),
+      { ...decideCall(calls[0]!, { keepCall: 0.1, keepResult: 0.1 }, options), action: 'drop_call' as const },
       decideCall(calls[1]!, { keepCall: 0.9, keepResult: 0.1 }, options),
       decideCall(calls[2]!, { keepCall: 0.9, keepResult: 0.9 }, options),
     ];
@@ -294,10 +294,10 @@ describe('decisions', () => {
     expect(kept[0]).toBe(messages[0]);
     expect(kept[2]).not.toBe(messages[4]);
     expect(kept[2]?.toolUses[0]?.text).toMatch(
-      new RegExp(`^${'x'.repeat(300)}\\n\\[fast-jev-compaction truncated 1700 chars`),
+      new RegExp(`^${'x'.repeat(300)}\\n\\[fast-jev-compaction cut 1400 chars`),
     );
     expect(kept[3]?.toolResults?.[0]?.text).toMatch(
-      new RegExp(`^${'x'.repeat(300)}\\n\\[fast-jev-compaction truncated 1700 chars`),
+      new RegExp(`^${'x'.repeat(300)}\\n\\[fast-jev-compaction cut 1400 chars`),
     );
     expect(kept[2]).not.toBe(messages[4]);
     expect(kept[3]).not.toBe(messages[5]);
@@ -312,23 +312,21 @@ describe('decisions', () => {
     expect(shortKept[3]).toBe(shortMessages[5]);
   });
 
-  it('honours truncateHeadChars, including a zero head', () => {
-    const messages = transcript();
-    const calls = collectToolCalls(messages, 0);
-    const decisions = [decideCall(calls[0]!, { keepCall: 0.9, keepResult: 0.1 }, { keepThreshold: 0.5 })];
-    const original = messages[2]!.toolResults![0]!.text;
-    const total = original.length;
-
-    const kept = applyDecisions(messages, decisions, calls, 50);
-    expect(kept[2]?.toolResults?.[0]?.text).toBe(
-      `${original.slice(0, 50)}\n[fast-jev-compaction truncated ${total - 50} chars of this tool result; re-run the tool if needed]`,
-    );
-    expect(kept[1]?.toolUses[0]?.text).toBe(kept[2]?.toolResults?.[0]?.text);
-
-    const noHead = applyDecisions(messages, decisions, calls, 0);
-    expect(noHead[2]?.toolResults?.[0]?.text).toBe(
-      `[fast-jev-compaction truncated ${total} chars of this tool result; re-run the tool if needed]`,
-    );
+  it('keeps the start, the end and a pointer, and leaves results under 1,500 chars whole', () => {
+    const cut = (text: string, head: number) => {
+      const messages = transcript();
+      messages[2]!.toolResults![0]!.text = text;
+      const calls = collectToolCalls(messages, 0);
+      const decisions = [decideCall(calls[0]!, { keepCall: 0.9, keepResult: 0.1 }, options)];
+      return applyDecisions(messages, decisions, calls, head)[2]?.toolResults?.[0]?.text ?? '';
+    };
+    const long = `START${'x'.repeat(2000)}END`;
+    expect(cut(long, 50).startsWith('START')).toBe(true);
+    expect(cut(long, 50).endsWith('END')).toBe(true);
+    expect(cut(long, 50)).toContain('cut 1908 chars');
+    expect(cut(long, 50)).toContain('search it for tool-1.');
+    expect(cut(long, 0)).not.toContain('START');
+    expect(cut('y'.repeat(1499), 50)).toBe('y'.repeat(1499));
   });
 });
 
@@ -336,6 +334,7 @@ describe('compact', () => {
   it('resends the full state with every batch and merges the answers', async () => {
     const seen: Seen[] = [];
     const messages = transcript();
+    messages[2]!.toolResults![0]!.text = 'x'.repeat(4000);
     const stateTokens = fitState(messages, collectToolCalls(messages, 1), {
       ...fit,
       goal: '',

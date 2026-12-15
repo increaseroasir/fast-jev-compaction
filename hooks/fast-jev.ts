@@ -228,6 +228,9 @@ async function getApiKey(
   $: {
     env: { get: (name: string) => Promise<string | undefined> };
     settings: { read: () => Promise<Readonly<Record<string, unknown>>> };
+    process: {
+      run: (argv: string[]) => Promise<{ exitCode: number | null; stdout: string }>;
+    };
   },
   config: HookConfig,
 ): Promise<string | undefined> {
@@ -240,6 +243,11 @@ async function getApiKey(
     const value = (env as Record<string, unknown>)['TYPESAFE_API_KEY'];
     if (typeof value === 'string' && value) return value;
   }
+  // The Mac Keychain entry that elostirion-fulfillment's scripts/jev-key writes.
+  const found = await $.process
+    .run(['security', 'find-generic-password', '-s', 'elostirion-typesafe-jev', '-w'])
+    .catch(() => undefined);
+  if (found?.exitCode === 0 && found.stdout.trim()) return found.stdout.trim();
   return undefined;
 }
 
